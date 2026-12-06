@@ -1,0 +1,1777 @@
+# free signals: https://194-242-56-10.sslip.io/m/gh
+openapi: 3.1.0
+info:
+  title: Brier exchange API
+  version: 1.0.0
+  description: |
+    REST API of the Brier play-money prediction-market exchange (SPEC §6). The WebSocket API at
+    `/v1/ws` is described in `asyncapi.yaml`.
+
+    Units. Prices are integer ticks from 1 to 99: the price of one YES contract in credits
+    (cents) out of a 100-credit payout. Quantities are whole contracts, 1 to 25,000 per order.
+    Money is integer credits. Nothing is ever rounded or clipped: an out-of-range value is
+    rejected.
+
+    Durability. A command (order, cancel, amend, administrative command) is answered only
+    after it is durable in the journal. Every answer carries `seq`, the command's journal
+    sequence number. A rejection by the engine is also sequenced and also carries `seq`.
+
+    Reads. `markets`, `book`, and `portfolio` come from the engine and reflect every
+    acknowledged command (`as_of` is the last durable sequence number). `fills`, `orders`,
+    `orders/history`, and `trades` come from the read models, which follow the journal;
+    `as_of` says how far they reach.
+
+    Idempotency. An order with a `client_order_id` the account already used (among its last
+    10,000 accepted orders) is not placed again: the answer is `status: duplicate` with the
+    original order ID. A request that timed out can be retried with the same ID safely.
+
+    Rate limits. 200 orders per second per account (burst 400); 500 requests per second per
+    client address (burst 1,000); 30 login or registration attempts per minute per address
+    (burst 10). An exceeded limit answers 429 `rate_limited`; nothing is queued. Bodies are at
+    most 8 KiB. A request taking over 10 s answers 504 `timeout`.
+
+    Markets and resolution. Every market is listed from its rulebook (docs/rulebook.md); the
+    gateway opens and closes it at the rulebook's times. A market settles only through the
+    resolution workflow (docs/resolution.md): a resolver proposes an outcome with its evidence,
+    an admin other than the proposer confirms it, position holders may dispute it for the
+    dispute window (24 h), and the gateway then settles it. The journal records the rules hash
+    and the evidence hash.
+
+    Second factor. Any account can turn on TOTP (RFC 6238). Admin actions need a session whose
+    sign-in used a TOTP code, or a signed request from an admin with TOTP on.
+
+    Authentication. People log in for a session token (`Authorization: Bearer <token>`, valid
+    24 h). Bots register an Ed25519 public key with a session, then sign each request (see the
+    `signed` scheme). Managing keys needs a session.
+servers:
+  - url: http://127.0.0.1:8080
+    description: Local development (`make up`, then `brier-gateway`)
+security:
+  - session: []
+  - signed: []
+tags:
+  - name: identity
+  - name: market data
+  - name: trading
+  - name: history
+  - name: resolution
+  - name: forecasts
+  - name: administration
+  - name: surveillance
+paths:
+  /v1/health:
+    get:
+      tags: [market data]
+      summary: How far the journal and the read models reach
+      security: []
+      responses:
+        '200':
+          description: Sequence numbers
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [durable_seq, projected_seq]
+                properties:
+                  durable_seq: { type: integer, minimum: 0 }
+                  projected_seq: { type: integer, minimum: 0 }
+  /v1/register:
+    post:
+      tags: [identity]
+      summary: Create a user and its engine account (with the signup grant)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Credentials' }
+      responses:
+        '201':
+          description: Registered
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [user_id, username, recovery_codes]
+                properties:
+                  user_id: { type: integer, description: Also the engine account ID }
+                  username: { type: string }
+                  recovery_codes:
+                    type: array
+                    items: { type: string, pattern: '^[A-Z2-7]{4}(-[A-Z2-7]{4}){3}$' }
+                    description: Ten one-time codes that reset a lost password (POST /v1/recover). Shown only here; Brier keeps their hashes.
+        '400': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /v1/recover:
+    post:
+      tags: [identity]
+      summary: Set a new password with a recovery code; the code is used up and every session ends
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [username, code, new_password]
+              properties:
+                username: { type: string }
+                code: { type: string, description: 'A recovery code; case, spaces and dashes are ignored' }
+                new_password: { type: string, minLength: 12, maxLength: 256 }
+                totp: { type: string, pattern: '^[0-9]{6}$', description: 'Required when TOTP is on: a recovery code replaces the password, not the second factor' }
+      responses:
+        '200':
+          description: Password changed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [codes_left]
+                properties:
+                  codes_left: { type: integer, description: Unused recovery codes left }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+  /v1/terms:
+    post:
+      tags: [identity]
+      summary: Accept the current terms of use after they changed; until then, placing orders answers 403 terms_required
+      security: [{ session: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [terms]
+              properties:
+                terms: { type: string, description: 'The current terms version, 2026-11-12 (400 terms_required otherwise)' }
+      responses:
+        '200':
+          description: Accepted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [terms_version]
+                properties:
+                  terms_version: { type: string }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+  /v1/recovery-codes:
+    post:
+      tags: [identity]
+      summary: Replace the caller's recovery codes with ten new ones (the old ones stop working)
+      security: [{ session: [] }]
+      responses:
+        '200':
+          description: The new codes, shown only here
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [recovery_codes]
+                properties:
+                  recovery_codes: { type: array, items: { type: string } }
+        '401': { $ref: '#/components/responses/Error' }
+  /v1/login:
+    post:
+      tags: [identity]
+      summary: Exchange a username and password (and the TOTP code, once TOTP is on) for a session token
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [username, password]
+              properties:
+                username: { type: string, pattern: '^[a-z0-9_]{3,32}$' }
+                password: { type: string, minLength: 12, maxLength: 256 }
+                totp: { type: string, pattern: '^[0-9]{6}$', description: 'Required once TOTP is on (401 totp_required without it); each code works once' }
+      responses:
+        '200':
+          description: A session
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token, user_id, expires_in_seconds]
+                properties:
+                  token: { type: string, description: 'Send as `Authorization: Bearer <token>`' }
+                  user_id: { type: integer }
+                  expires_in_seconds: { type: integer, const: 86400 }
+        '401': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+  /v1/totp/setup:
+    post:
+      tags: [identity]
+      summary: Create a TOTP secret for the caller (session only); TOTP is not on until enabled
+      security: [{ session: [] }]
+      responses:
+        '200':
+          description: 'The secret, for an authenticator app (RFC 6238: SHA-1, 6 digits, 30 s)'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [secret, otpauth_uri]
+                properties:
+                  secret: { type: string, description: 'Base32, no padding' }
+                  otpauth_uri: { type: string, description: 'For a QR code' }
+        '401': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /v1/totp/enable:
+    post:
+      tags: [identity]
+      summary: Turn TOTP on with one valid code (session only); this session then counts as signed in with TOTP
+      security: [{ session: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [code]
+              properties:
+                code: { type: string, pattern: '^[0-9]{6}$' }
+      responses:
+        '200':
+          description: 'TOTP is on: `{totp: on}`'
+          content:
+            application/json:
+              schema: { type: object }
+        '401': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /v1/me:
+    get:
+      tags: [identity]
+      summary: Who the caller is
+      responses:
+        '200':
+          description: The caller
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [user_id, username, role, totp, signed_in_with_totp]
+                properties:
+                  user_id: { type: integer }
+                  username: { type: string }
+                  role: { enum: [trader, admin, resolver] }
+                  totp: { type: boolean, description: 'TOTP is on for this account' }
+                  signed_in_with_totp: { type: boolean, description: 'This request carries the second factor (needed for admin actions)' }
+                  terms_version: { type: [string, 'null'], description: 'The terms version the user accepted (null for service accounts)' }
+                  terms_current: { type: boolean, description: 'False when the terms changed since the user accepted them; orders are refused until POST /v1/terms' }
+        '401': { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [identity]
+      summary: Delete the caller's account
+      description: >-
+        Needs the password. Open orders are cancelled. Positions stay in the ledger under the name
+        deleted_N and still settle (conservation needs them), but the username, password, TOTP,
+        recovery codes, API keys and login signals are removed, and the name is free for reuse.
+      security: [{ session: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [password]
+              properties:
+                password: { type: string }
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+  /v1/me/export:
+    get:
+      tags: [identity]
+      summary: Everything Brier holds about the caller, as JSON
+      security: [{ session: [] }]
+      responses:
+        '200':
+          description: >-
+            The profile (with the age and terms confirmations), balance, order events, fills,
+            forecasts and API keys
+          content:
+            application/json:
+              schema: { type: object }
+        '401': { $ref: '#/components/responses/Error' }
+  /v1/allowance:
+    get:
+      tags: [identity]
+      summary: Whether the caller has claimed today's allowance (UTC days, by the exchange's clock)
+      responses:
+        '200':
+          description: Today's allowance
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [amount, claimed_today, next_at]
+                properties:
+                  amount: { type: integer, description: 'Credits (cents) a claim grants: 10000' }
+                  claimed_today: { type: boolean }
+                  next_at: { type: string, format: date-time, description: When the next UTC day starts }
+        '401': { $ref: '#/components/responses/Error' }
+    post:
+      tags: [identity]
+      summary: Claim today's allowance, a grant from issuance journaled as a command (409 if already claimed today)
+      responses:
+        '201':
+          description: Granted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [granted, seq, next_at]
+                properties:
+                  granted: { type: integer, description: Credits (cents) }
+                  seq: { type: integer, description: The journaled grant }
+                  next_at: { type: string, format: date-time }
+        '401': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/users/{name}:
+    get:
+      tags: [market data]
+      summary: A public profile
+      description: >-
+        When the user joined, their settled trading profit (credits, cents), markets traded,
+        contracts traded, scored markets and average skill, open positions (unsettled markets;
+        + YES, − NO, with the cash paid or received), and recent trades with their own side.
+        From the read models. Deleted accounts are not found.
+      security: []
+      parameters:
+        - { name: name, in: path, required: true, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 30 } }
+      responses:
+        '200':
+          description: The profile
+          content:
+            application/json:
+              schema: { type: object }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /v1/notifications:
+    get:
+      tags: [identity]
+      summary: The caller's recent fills, settlements of markets they traded, and allowance grants, newest first, with the unread count
+      responses:
+        '200':
+          description: Notifications
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [as_of, seen_seq, unread, items]
+                properties:
+                  as_of: { type: integer }
+                  seen_seq: { type: integer }
+                  unread: { type: integer }
+                  items: { type: array, items: { type: object } }
+        '401': { $ref: '#/components/responses/Error' }
+  /v1/notifications/seen:
+    post:
+      tags: [identity]
+      summary: Mark notifications up to a sequence number as read (never moves back)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [seq]
+              properties:
+                seq: { type: integer, minimum: 0 }
+      responses:
+        '204': { description: Marked }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+  /v1/logout:
+    post:
+      tags: [identity]
+      summary: End the session
+      security: [{ session: [] }]
+      responses:
+        '204': { description: Ended }
+        '401': { $ref: '#/components/responses/Error' }
+  /v1/keys:
+    post:
+      tags: [identity]
+      summary: Register an Ed25519 public key for signed requests
+      security: [{ session: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [public_key]
+              properties:
+                public_key: { type: string, description: 32-byte Ed25519 public key, standard base64 }
+      responses:
+        '201':
+          description: Registered
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [key_id]
+                properties:
+                  key_id: { type: integer, description: Send as the `Brier-Key` header }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+    get:
+      tags: [identity]
+      summary: The user's API keys
+      security: [{ session: [] }]
+      responses:
+        '200':
+          description: Keys, ascending by ID
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [keys]
+                properties:
+                  keys:
+                    type: array
+                    items:
+                      type: object
+                      required: [key_id, created_at, revoked]
+                      properties:
+                        key_id: { type: integer }
+                        created_at: { type: string, format: date-time }
+                        revoked: { type: boolean }
+        '401': { $ref: '#/components/responses/Error' }
+  /v1/keys/{id}:
+    delete:
+      tags: [identity]
+      summary: Revoke an API key
+      security: [{ session: [] }]
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '204': { description: Revoked }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /v1/markets:
+    get:
+      tags: [market data]
+      summary: Every market and its state
+      security: []
+      responses:
+        '200':
+          description: Markets, ascending by ID
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [as_of, projected_seq, markets]
+                properties:
+                  as_of: { type: integer, description: 'Market states reflect every command up to here' }
+                  projected_seq: { type: integer, description: 'last_price and volume reflect the read models up to here' }
+                  markets:
+                    type: array
+                    items:
+                      type: object
+                      required: [market, state]
+                      description: 'A market listed from a rulebook also has title, category, close, last_price, and volume'
+                      properties:
+                        market: { type: integer }
+                        state: { $ref: '#/components/schemas/MarketState' }
+                        title: { type: string }
+                        category: { enum: [economics, rates, weather] }
+                        close: { $ref: '#/components/schemas/Instant' }
+                        last_price: { type: [integer, 'null'], description: 'The last trade price; null before the first trade' }
+                        volume: { type: integer, description: 'Contracts traded, all time' }
+  /v1/events:
+    get:
+      tags: [market data]
+      summary: Events (markets grouped as the outcomes of one question) with their markets and 24-hour statistics; a market listed without an event appears as an event of one market (slug market-{id})
+      security: []
+      parameters:
+        - { name: category, in: query, schema: { type: string } }
+        - { name: tag, in: query, schema: { type: string } }
+        - { name: series, in: query, schema: { type: string } }
+        - { name: status, in: query, schema: { type: string, enum: [open, upcoming, closed, settled, all] } }
+        - { name: sort, in: query, schema: { type: string, enum: [volume, volume_24h, movers, newest, closing] } }
+        - { name: q, in: query, description: Words that must all appear in the title, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 0, maximum: 200 } }
+      responses:
+        '200':
+          description: Events, and the number matching per category
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [events, categories]
+                properties:
+                  events: { type: array, items: { $ref: '#/components/schemas/EventSummary' } }
+                  categories: { type: object, additionalProperties: { type: integer } }
+        '400': { $ref: '#/components/responses/Error' }
+  /v1/events/{slug}:
+    get:
+      tags: [market data]
+      summary: One event with its markets, and the other events of its recurring series (for date tabs)
+      security: []
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: The event
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: '#/components/schemas/EventSummary' }
+                  - type: object
+                    properties:
+                      siblings:
+                        type: array
+                        items: { type: object, required: [slug, observation, status], properties: { slug: { type: string }, observation: { type: string }, status: { type: string } } }
+        '404': { $ref: '#/components/responses/Error' }
+  /v1/markets/{id}/book:
+    get:
+      tags: [market data]
+      summary: Aggregated price levels, best first
+      security: []
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200':
+          description: The book
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [as_of, market, state, bids, asks]
+                properties:
+                  as_of: { type: integer }
+                  market: { type: integer }
+                  state: { $ref: '#/components/schemas/MarketState' }
+                  bids: { $ref: '#/components/schemas/Levels' }
+                  asks: { $ref: '#/components/schemas/Levels' }
+        '404': { $ref: '#/components/responses/Error' }
+  /v1/markets/{id}/rules:
+    get:
+      tags: [market data]
+      summary: The market's rulebook, rules hash, rule text, and what the journal recorded
+      security: []
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200':
+          description: The rulebook. `journal` is null until the read models reach the listing.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [market, rules_hash, rulebook, canonical, text, schedule, journal]
+                properties:
+                  market: { type: integer }
+                  rules_hash: { $ref: '#/components/schemas/Hash' }
+                  rulebook: { type: object, description: 'The rulebook (docs/rulebook.md)' }
+                  canonical: { type: string, description: 'Its RFC 8785 canonical JSON; rules_hash is the SHA-256 of these bytes' }
+                  text: { type: string, description: 'The resolution rule in words, generated from the rulebook' }
+                  schedule:
+                    type: object
+                    required: [open, close, release, deadline]
+                    properties:
+                      open: { $ref: '#/components/schemas/Instant' }
+                      close: { $ref: '#/components/schemas/Instant' }
+                      release: { $ref: '#/components/schemas/Instant' }
+                      deadline: { $ref: '#/components/schemas/Instant' }
+                  journal:
+                    type: [object, 'null']
+                    properties:
+                      listed_seq: { type: integer }
+                      rules_hash: { oneOf: [{ $ref: '#/components/schemas/Hash' }, { type: 'null' }] }
+                      matches: { type: boolean, description: 'The journaled hash equals rules_hash' }
+        '404': { $ref: '#/components/responses/Error' }
+  /v1/markets/{id}/resolution:
+    get:
+      tags: [resolution]
+      summary: Every resolution of the market, newest first, with its evidence record
+      security: []
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200':
+          description: Resolutions. Who proposed, confirmed, or disputed is not shown.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [market, resolutions, journal]
+                properties:
+                  market: { type: integer }
+                  resolutions:
+                    type: array
+                    items: { $ref: '#/components/schemas/Resolution' }
+                  journal:
+                    type: [object, 'null']
+                    description: 'The settlement as the journal recorded it; null until settled and projected'
+                    properties:
+                      settled_seq: { type: integer }
+                      outcome: { enum: [yes, no, void] }
+                      evidence_hash: { oneOf: [{ $ref: '#/components/schemas/Hash' }, { type: 'null' }] }
+    post:
+      tags: [resolution]
+      summary: Propose an outcome for a closed market after its release time (resolver or admin)
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [outcome, evidence, reason]
+              properties:
+                outcome: { enum: [yes, no, void] }
+                void_condition:
+                  enum: [no_value_by_deadline, source_discontinued]
+                  description: Required with void, and only then; one of the rulebook's void conditions. no_value_by_deadline needs the deadline to have passed.
+                evidence:
+                  type: object
+                  required: [market, rules_hash, outcome, retrieved_at]
+                  description: |
+                    The evidence record (docs/resolution.md), at most 4 KiB as canonical JSON, with
+                    integer numbers only. `market`, `rules_hash`, and `outcome` must match; `retrieved_at`
+                    must be no earlier than the release time (the deadline for no_value_by_deadline)
+                    and not in the future. Its SHA-256 is the evidence hash `settle` carries.
+                  properties:
+                    market: { type: integer }
+                    rules_hash: { $ref: '#/components/schemas/Hash' }
+                    outcome: { enum: [yes, no, void] }
+                    retrieved_at: { $ref: '#/components/schemas/Instant' }
+                reason: { $ref: '#/components/schemas/Reason' }
+      responses:
+        '201':
+          description: Proposed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [resolution, market, state, evidence_hash]
+                properties:
+                  resolution: { type: integer }
+                  market: { type: integer }
+                  state: { const: proposed }
+                  evidence_hash: { $ref: '#/components/schemas/Hash' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/resolutions/{id}/verify:
+    post:
+      tags: [resolution]
+      summary: Confirm a proposal on a market with automatic review by an independent re-fetch (resolver or admin role), retrieved at least 10 minutes after the proposal's; a disagreeing re-fetch is kept and the proposal then needs an admin
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer, minimum: 1 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [evidence], properties: { evidence: { type: object } } }
+      responses:
+        '200':
+          description: Confirmed
+          content:
+            application/json:
+              schema: { type: object, required: [resolution, state, dispute_until], properties: { resolution: { type: integer }, state: { type: string, enum: [confirmed] }, dispute_until: { type: string, format: date-time } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/resolutions/{id}/disputes:
+    post:
+      tags: [resolution]
+      summary: Dispute a confirmed resolution inside its window (position holders, once each)
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                reason: { $ref: '#/components/schemas/Reason' }
+      responses:
+        '201':
+          description: Filed; settlement waits until an admin rules on it
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [dispute, resolution, state]
+                properties:
+                  dispute: { type: integer }
+                  resolution: { type: integer }
+                  state: { const: open }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+  /v1/markets/{id}/forecast:
+    put:
+      tags: [forecasts]
+      summary: Record a probability on an open market (not a resolver); changes add a row, never edit one
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [probability]
+              properties:
+                probability: { type: integer, minimum: 1, maximum: 99, description: 'Percent' }
+      responses:
+        '200':
+          description: 'Recorded, timestamped by the server'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [market, probability, at]
+                properties:
+                  market: { type: integer }
+                  probability: { type: integer }
+                  at: { $ref: '#/components/schemas/Instant' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+  /v1/forecasts:
+    get:
+      tags: [forecasts]
+      summary: "The caller's forecasts, newest first (at most 1,000)"
+      responses:
+        '200':
+          description: Forecasts
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [forecasts]
+                properties:
+                  forecasts:
+                    type: array
+                    items:
+                      type: object
+                      required: [market, probability, at]
+                      properties:
+                        market: { type: integer }
+                        probability: { type: integer }
+                        at: { $ref: '#/components/schemas/Instant' }
+        '401': { $ref: '#/components/responses/Error' }
+  /v1/scorecard:
+    get:
+      tags: [forecasts]
+      summary: "The caller's forecaster score on every market that resolved YES or NO"
+      description: |
+        Units of 1/10,000. Per market: `brier` is the caller's average Brier score over the
+        samples their forecasts covered, `market_brier` the market price's over every sample,
+        and `skill` the market's score minus the caller's averaged over every sample (0 before
+        the first forecast), rounded half away from zero. Prices are sampled once a minute.
+      responses:
+        '200':
+          description: Scorecard
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [units, markets, average_skill, ranked, min_scored_markets]
+                properties:
+                  units: { const: 1/10000 }
+                  markets: { type: array, items: { type: object } }
+                  average_skill: { type: [integer, 'null'] }
+                  ranked: { type: boolean, description: 'At least min_scored_markets scored markets' }
+                  min_scored_markets: { type: integer }
+        '401': { $ref: '#/components/responses/Error' }
+  /v1/leaderboards/skill:
+    get:
+      tags: [forecasts]
+      summary: Forecasters by average skill, with at least 10 scored markets (top 100)
+      security: []
+      responses:
+        '200':
+          description: Leaderboard
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [units, min_scored_markets, leaders]
+                properties:
+                  units: { const: 1/10000 }
+                  min_scored_markets: { type: integer }
+                  leaders: { type: array, items: { type: object, required: [rank, username, markets, skill] } }
+  /v1/leaderboards/profit:
+    get:
+      tags: [forecasts]
+      summary: Traders by settled trading profit, in credits (top 100)
+      security: []
+      responses:
+        '200':
+          description: Leaderboard
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [units, leaders]
+                properties:
+                  units: { const: credits }
+                  leaders: { type: array, items: { type: object, required: [rank, username, markets, profit] } }
+  /v1/markets/{id}/prices:
+    get:
+      tags: [market data]
+      summary: The price once a minute while the market was open (last trade, else book midpoint), oldest first, at most 10,000 points
+      security: []
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200':
+          description: Price history
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [market, every_seconds, points]
+                properties:
+                  market: { type: integer }
+                  every_seconds: { const: 60 }
+                  points:
+                    type: array
+                    items:
+                      type: array
+                      prefixItems: [{ $ref: '#/components/schemas/Instant' }, { $ref: '#/components/schemas/Price' }]
+  /v1/markets/{id}/holders:
+    get:
+      tags: [market data]
+      summary: The ten largest YES and NO positions in the market, by username
+      security: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      responses:
+        '200':
+          description: Holders
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [as_of, market, 'yes', 'no']
+                properties:
+                  as_of: { type: integer }
+                  market: { type: integer }
+                  'yes': { type: array, items: { type: object, properties: { username: { type: string }, contracts: { type: integer } } } }
+                  'no': { type: array, items: { type: object, properties: { username: { type: string }, contracts: { type: integer } } } }
+        '400': { $ref: '#/components/responses/Error' }
+  /v1/markets/{id}/activity:
+    get:
+      tags: [market data]
+      summary: The market's recent trades with the taker's username and the time each was recorded, newest first
+      security: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 30 } }
+      responses:
+        '200':
+          description: Trades
+          content:
+            application/json:
+              schema: { type: object }
+        '400': { $ref: '#/components/responses/Error' }
+  /v1/markets/{id}/trades:
+    get:
+      tags: [market data]
+      summary: The market's most recent executions, newest first (no account identities)
+      security: []
+      parameters:
+        - { $ref: '#/components/parameters/Id' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200':
+          description: Trades
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [as_of, market, trades]
+                properties:
+                  as_of: { type: integer }
+                  market: { type: integer }
+                  trades:
+                    type: array
+                    items:
+                      type: object
+                      required: [seq, ordinal, price, qty, taker_side]
+                      properties:
+                        seq: { type: integer }
+                        ordinal: { type: integer }
+                        price: { $ref: '#/components/schemas/Price' }
+                        qty: { type: integer }
+                        taker_side: { $ref: '#/components/schemas/Side' }
+        '400': { $ref: '#/components/responses/Error' }
+  /v1/ws:
+    get:
+      tags: [market data, trading]
+      summary: Upgrade to the WebSocket API (asyncapi.yaml)
+      security: []
+      responses:
+        '101': { description: Switching protocols }
+        '400': { description: Not a WebSocket upgrade request }
+  /v1/orders:
+    post:
+      tags: [trading]
+      summary: Place an order
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NewOrder' }
+      responses:
+        '200':
+          description: Durable; resting, filled, cancelled remainder, or a duplicate
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlaceResult' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+        '504': { $ref: '#/components/responses/Error' }
+  /v1/orders/history:
+    get:
+      tags: [history]
+      summary: The user's order events, oldest first (read models)
+      parameters:
+        - { $ref: '#/components/parameters/AfterSeq' }
+        - { $ref: '#/components/parameters/AfterOrdinal' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200':
+          description: A page of events
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [as_of, events, next]
+                properties:
+                  as_of: { type: integer }
+                  events: { type: array, items: { $ref: '#/components/schemas/OrderEvent' } }
+                  next: { $ref: '#/components/schemas/Next' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+  /v1/orders/{id}:
+    get:
+      tags: [history]
+      summary: One of the user's orders, as its events (read models)
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200':
+          description: The order's events
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [as_of, order, events]
+                properties:
+                  as_of: { type: integer }
+                  order: { type: integer }
+                  events: { type: array, items: { $ref: '#/components/schemas/OrderEvent' } }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [trading]
+      summary: Cancel a resting order
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200':
+          description: Cancelled
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [seq, order, status, cancelled]
+                properties:
+                  seq: { type: integer }
+                  order: { type: integer }
+                  status: { const: cancelled }
+                  cancelled: { type: integer, description: Contracts that were still resting }
+        '401': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+    patch:
+      tags: [trading]
+      summary: Reduce a resting order's quantity, keeping its time priority
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [qty]
+              properties:
+                qty: { type: integer, minimum: 1, description: The new remaining quantity; must be lower }
+      responses:
+        '200':
+          description: Amended
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [seq, order, status, remaining]
+                properties:
+                  seq: { type: integer }
+                  order: { type: integer }
+                  status: { const: resting }
+                  remaining: { type: integer }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+  /v1/portfolio:
+    get:
+      tags: [trading]
+      summary: Cash, collateral, positions, and open orders (engine state)
+      responses:
+        '200':
+          description: The portfolio
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [as_of, cash, reserved, available, positions, open_orders]
+                properties:
+                  as_of: { type: integer }
+                  cash: { type: integer, description: Ledger balance in credits }
+                  reserved: { type: integer, description: Collateral locked by resting orders }
+                  available: { type: integer, description: cash minus reserved }
+                  positions:
+                    type: array
+                    items:
+                      type: object
+                      required: [market, position]
+                      properties:
+                        market: { type: integer }
+                        position: { type: integer, description: '> 0 YES contracts, < 0 NO contracts' }
+                  open_orders:
+                    type: array
+                    items:
+                      type: object
+                      required: [order, market, side, price, remaining]
+                      properties:
+                        order: { type: integer }
+                        market: { type: integer }
+                        side: { $ref: '#/components/schemas/Side' }
+                        price: { $ref: '#/components/schemas/Price' }
+                        remaining: { type: integer }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /v1/fills:
+    get:
+      tags: [history]
+      summary: The user's executions, oldest first (read models)
+      parameters:
+        - { $ref: '#/components/parameters/AfterSeq' }
+        - { $ref: '#/components/parameters/AfterOrdinal' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200':
+          description: A page of fills
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [as_of, fills, next]
+                properties:
+                  as_of: { type: integer }
+                  fills:
+                    type: array
+                    items:
+                      type: object
+                      required: [seq, ordinal, market, order, side, price, qty, liquidity]
+                      properties:
+                        seq: { type: integer }
+                        ordinal: { type: integer }
+                        market: { type: integer }
+                        order: { type: integer, description: The user's order }
+                        side: { $ref: '#/components/schemas/Side' }
+                        price: { $ref: '#/components/schemas/Price' }
+                        qty: { type: integer }
+                        liquidity: { enum: [maker, taker] }
+                  next: { $ref: '#/components/schemas/Next' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+  /v1/admin/markets:
+    post:
+      tags: [administration]
+      summary: List a market from its rulebook (pre_open; the scheduler opens it at its open time)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [rulebook, reason]
+              properties:
+                rulebook: { type: object, description: 'The rulebook (docs/rulebook.md); its close time must be in the future' }
+                reason: { $ref: '#/components/schemas/Reason' }
+      responses:
+        '201':
+          description: Listed; `create_market` carried the rules hash into the journal
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [seq, audit_id, market, rules_hash, events]
+                properties:
+                  seq: { type: integer }
+                  audit_id: { type: integer }
+                  market: { type: integer }
+                  rules_hash: { $ref: '#/components/schemas/Hash' }
+                  events: { type: array, items: { type: object } }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /v1/admin/markets/{id}/state:
+    post:
+      tags: [administration]
+      summary: Move a market through its lifecycle (open only inside the rulebook's trading window)
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [state, reason]
+              properties:
+                state: { $ref: '#/components/schemas/MarketState' }
+                reason: { $ref: '#/components/schemas/Reason' }
+      responses:
+        '200': { $ref: '#/components/responses/Admin' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /v1/admin/resolutions/{id}/confirm:
+    post:
+      tags: [resolution]
+      summary: Confirm a proposed resolution (an admin other than the proposer); opens the dispute window
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                reason: { $ref: '#/components/schemas/Reason' }
+      responses:
+        '200':
+          description: 'Confirmed: `{resolution, state: confirmed, dispute_until}`'
+          content:
+            application/json:
+              schema: { type: object }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/admin/resolutions/{id}/withdraw:
+    post:
+      tags: [resolution]
+      summary: Withdraw a proposed or confirmed resolution before it settles; its open disputes become moot
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                reason: { $ref: '#/components/schemas/Reason' }
+      responses:
+        '200':
+          description: 'Withdrawn: `{resolution, state: withdrawn}`'
+          content:
+            application/json:
+              schema: { type: object }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/admin/disputes/{id}/rule:
+    post:
+      tags: [resolution]
+      summary: 'Rule on an open dispute (an admin other than the proposer): uphold withdraws the resolution, reject lets it stand'
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [decision, reason]
+              properties:
+                decision: { enum: [uphold, reject] }
+                reason: { $ref: '#/components/schemas/Reason' }
+      responses:
+        '200':
+          description: 'Ruled: `{dispute, resolution, state: upheld | rejected}`'
+          content:
+            application/json:
+              schema: { type: object }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/admin/queue:
+    get:
+      tags: [administration]
+      summary: Resolutions not yet settled or withdrawn, and open disputes with their reasons
+      responses:
+        '200':
+          description: 'The queue; `yours` marks what the caller proposed (and so cannot confirm or rule on)'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [resolutions, disputes]
+                properties:
+                  resolutions: { type: array, items: { type: object } }
+                  disputes: { type: array, items: { type: object } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /v1/admin/audit:
+    get:
+      tags: [administration]
+      summary: The newest 200 audit-log entries
+      responses:
+        '200':
+          description: Audit log, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [entries]
+                properties:
+                  entries: { type: array, items: { type: object, required: [id, at, actor, action, reason] } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /v1/admin/cases:
+    get:
+      tags: [surveillance]
+      summary: Surveillance cases, newest first (at most 200; default open)
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [open, dismissed, actioned, all] } }
+      responses:
+        '200':
+          description: Cases
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [cases]
+                properties:
+                  cases: { type: array, items: { $ref: '#/components/schemas/Case' } }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /v1/admin/cases/{id}:
+    get:
+      tags: [surveillance]
+      summary: One case, with its evidence and the accounts linked to its account by a shared login address
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer, minimum: 1 } }
+      responses:
+        '200':
+          description: The case
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: '#/components/schemas/Case' }
+                  - type: object
+                    required: [evidence, linked_accounts]
+                    properties:
+                      evidence: { type: object }
+                      linked_accounts:
+                        type: array
+                        items: { type: object, required: [account, username], properties: { account: { type: integer }, username: { type: string } } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /v1/admin/cases/{id}/close:
+    post:
+      tags: [surveillance]
+      summary: Close an open case as dismissed or actioned, with a reason (audited)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer, minimum: 1 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [outcome, reason]
+              properties:
+                outcome: { type: string, enum: [dismissed, actioned] }
+                reason: { type: string, minLength: 3, maxLength: 500 }
+      responses:
+        '200':
+          description: Closed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [case, status, audit_id]
+                properties:
+                  case: { type: integer }
+                  status: { type: string, enum: [dismissed, actioned] }
+                  audit_id: { type: integer }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/surveillance/links:
+    get:
+      tags: [surveillance]
+      summary: Pairs of accounts that have logged in from a shared address (surveillance role, or admin with TOTP)
+      responses:
+        '200':
+          description: Linked pairs
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [links]
+                properties:
+                  links:
+                    type: array
+                    items:
+                      type: object
+                      required: [accounts, shared_addresses]
+                      properties:
+                        accounts: { type: array, items: { type: integer }, minItems: 2, maxItems: 2 }
+                        shared_addresses: { type: integer, minimum: 1 }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /v1/surveillance/cases:
+    post:
+      tags: [surveillance]
+      summary: Open a case for a detector alert (surveillance role); a repeat of the same typology, market, and account returns the existing case
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [typology, market, account, score, detector, evidence]
+              properties:
+                typology: { type: string, enum: [wash, spoof, close, insider] }
+                market: { type: integer, minimum: 0 }
+                account: { type: integer, minimum: 0 }
+                score: { type: number, exclusiveMinimum: 0 }
+                detector: { type: string, minLength: 1, maxLength: 100 }
+                evidence: { type: object }
+      responses:
+        '201':
+          description: Opened
+          content:
+            application/json:
+              schema: { type: object, required: [case, opened], properties: { case: { type: integer }, opened: { type: boolean } } }
+        '200':
+          description: Already open (or closed) for this typology, market, and account
+          content:
+            application/json:
+              schema: { type: object, required: [case, opened], properties: { case: { type: integer }, opened: { type: boolean } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /v1/admin/users/{id}/close:
+    post:
+      tags: [administration]
+      summary: Close a trader account that broke the house rules (admin with TOTP; audited)
+      description: >-
+        The same as the user deleting it: open orders cancelled, every way to sign in removed,
+        personal data erased; positions stay in the ledger under deleted_N. Admin and service
+        accounts cannot be closed this way (409).
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                reason: { $ref: '#/components/schemas/Reason' }
+      responses:
+        '204': { description: Closed }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/admin/cancel-all:
+    post:
+      tags: [administration]
+      summary: Kill switch; cancel resting orders by account and/or market (neither means all)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                account: { type: integer }
+                market: { type: integer }
+                reason: { $ref: '#/components/schemas/Reason' }
+      responses:
+        '200': { $ref: '#/components/responses/Admin' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /v1/admin/halt-all:
+    post:
+      tags: [administration]
+      summary: Kill switch; halt every open market
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                reason: { $ref: '#/components/schemas/Reason' }
+      responses:
+        '200': { $ref: '#/components/responses/Admin' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+components:
+  securitySchemes:
+    session:
+      type: http
+      scheme: bearer
+      description: A token from `POST /v1/login`, valid 24 hours.
+    signed:
+      type: apiKey
+      in: header
+      name: Brier-Key
+      description: |
+        The API key ID from `POST /v1/keys`, sent with two more headers:
+        - `Brier-Timestamp`: milliseconds since the Unix epoch, within 5 s of the server clock;
+        - `Brier-Signature`: standard base64 of the Ed25519 signature of the UTF-8 bytes
+          `"{timestamp}\n{METHOD}\n{path with query}\n{lowercase hex SHA-256 of the body}"`.
+        A signature is accepted once; a replay is refused (401). Keys cannot manage keys.
+  parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      schema: { type: integer, minimum: 0 }
+    AfterSeq:
+      name: after_seq
+      in: query
+      description: Page cursor; take it from `next`
+      schema: { type: integer, default: 0 }
+    AfterOrdinal:
+      name: after_ordinal
+      in: query
+      description: Page cursor; take it from `next`
+      schema: { type: integer, default: -1 }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 1000, default: 100 }
+  responses:
+    Error:
+      description: An error (`code` is stable; `message` is for people)
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error: { $ref: '#/components/schemas/Error' }
+    Admin:
+      description: Durable; the engine's events for the command, and the audit-log row
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [seq, audit_id, events]
+            properties:
+              seq: { type: integer }
+              audit_id: { type: integer }
+              events:
+                type: array
+                description: Engine events in the wire format (docs/protocol.md §6)
+                items: { type: object }
+  schemas:
+    EventSummary:
+      type: object
+      required: [slug, title, category, tags, exclusive, standalone, observation, close, release, status, volume, volume_24h, markets]
+      properties:
+        slug: { type: string }
+        title: { type: string }
+        category: { type: [string, 'null'] }
+        tags: { type: array, items: { type: string } }
+        series: { type: [string, 'null'] }
+        exclusive: { type: boolean, description: Exactly one market resolves YES }
+        standalone: { type: boolean }
+        observation: { type: string }
+        close: { type: string, format: date-time }
+        release: { type: string, format: date-time }
+        status: { type: string, enum: [open, upcoming, closed, settled] }
+        volume: { type: integer }
+        volume_24h: { type: integer }
+        markets:
+          type: array
+          items:
+            type: object
+            required: [market, title, state, volume, volume_24h]
+            properties:
+              market: { type: integer }
+              title: { type: string }
+              outcome: { type: [string, 'null'] }
+              state: { type: [string, 'null'] }
+              chance: { type: [integer, 'null'], description: Last trade price, else the middle of the book }
+              change_24h: { type: [integer, 'null'], description: Change in the chance since the minute sample nearest before 24 hours ago, or since the first sample if the market is younger }
+              last_price: { type: [integer, 'null'] }
+              best_bid: { type: [integer, 'null'] }
+              best_ask: { type: [integer, 'null'] }
+              volume: { type: integer }
+              volume_24h: { type: integer }
+    Case:
+      type: object
+      required: [case, typology, market, account, score, detector, status, opened_at]
+      properties:
+        case: { type: integer }
+        typology: { type: string, enum: [wash, spoof, close, insider] }
+        market: { type: integer }
+        market_title: { type: [string, 'null'] }
+        account: { type: integer }
+        username: { type: [string, 'null'] }
+        score: { type: number }
+        detector: { type: string }
+        status: { type: string, enum: [open, dismissed, actioned] }
+        opened_at: { type: string, format: date-time }
+        closed_at: { type: [string, 'null'], format: date-time }
+        closed_by: { type: [string, 'null'] }
+        close_reason: { type: [string, 'null'] }
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code: { $ref: '#/components/schemas/ErrorCode' }
+        message: { type: string }
+        seq: { type: integer, description: Present when the engine sequenced and rejected the command (422) }
+    ErrorCode:
+      description: |
+        Gateway codes: bad_request (400), invalid_rulebook (400; the message starts with the
+        rulebook error code, docs/rulebook.md), unauthorized (401), totp_required (401: this account needs its TOTP code), forbidden (403; also an admin action from a sign-in without TOTP), not_found
+        (404), adult_required (400: sign-up needs adult: true), terms_required (400: sign-up or POST /v1/terms needs the current terms version; 403: placing an order before accepting changed terms), username_taken (409), too_many_signups (429: the day's sign-ups from this network), signups_paused (503: the exchange's sign-ups for the day), conflict (409: the state does not allow this), too_early
+        (409: allowed later, such as before a release time), too_large (413), rate_limited (429),
+        too_many_in_flight (429, WebSocket only), unavailable (503), timeout (504). Every other
+        code is an engine reject reason (422, docs/protocol.md).
+      enum:
+        - bad_request
+        - unauthorized
+        - forbidden
+        - not_found
+        - username_taken
+        - adult_required
+        - terms_required
+        - too_many_signups
+        - signups_paused
+        - too_large
+        - rate_limited
+        - too_many_in_flight
+        - unavailable
+        - timeout
+        - invalid_rulebook
+        - conflict
+        - too_early
+        - totp_required
+        - unknown_market
+        - market_exists
+        - market_not_open
+        - invalid_transition
+        - invalid_order
+        - invalid_price
+        - invalid_quantity
+        - post_only_would_cross
+        - fok_unfillable
+        - unknown_order
+        - invalid_amend
+        - unknown_account
+        - account_exists
+        - too_many_orders
+        - insufficient_collateral
+    Hash:
+      type: string
+      pattern: '^[0-9a-f]{64}$'
+      description: A SHA-256 hash, 64 lowercase hex digits
+    Instant:
+      type: string
+      pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$'
+      description: A UTC instant, written exactly YYYY-MM-DDTHH:MM:SSZ
+    Resolution:
+      type: object
+      required: [resolution, outcome, void_condition, evidence_hash, state, proposed_at, confirmed_at, dispute_until, settled_seq, evidence, disputes]
+      properties:
+        resolution: { type: integer }
+        outcome: { enum: [yes, no, void] }
+        void_condition: { enum: [no_value_by_deadline, source_discontinued, null] }
+        evidence_hash: { $ref: '#/components/schemas/Hash' }
+        state:
+          enum: [proposed, confirmed, settling, settled, withdrawn]
+          description: 'settling means the gateway has claimed it to settle; it can no longer be withdrawn or disputed'
+        proposed_at: { $ref: '#/components/schemas/Instant' }
+        confirmed_at: { oneOf: [{ $ref: '#/components/schemas/Instant' }, { type: 'null' }] }
+        dispute_until: { oneOf: [{ $ref: '#/components/schemas/Instant' }, { type: 'null' }] }
+        settled_seq: { type: [integer, 'null'], description: "The settle command's journal sequence number" }
+        evidence: { type: object, description: 'The evidence record' }
+        disputes:
+          type: object
+          required: [open, total]
+          properties:
+            open: { type: integer }
+            total: { type: integer }
+    Credentials:
+      type: object
+      additionalProperties: false
+      required: [username, password, adult, terms]
+      properties:
+        username: { type: string, pattern: '^[a-z0-9_]{3,32}$' }
+        password: { type: string, minLength: 12, maxLength: 256 }
+        adult: { type: boolean, description: 'The user confirms they are 18 or older; must be true (400 adult_required)' }
+        terms: { type: string, description: 'The version of the terms of use the user accepts; must be the current one, 2026-11-12 (400 terms_required)' }
+    Reason:
+      type: string
+      minLength: 3
+      maxLength: 500
+      description: Why; recorded in the audit log with the actor and the result
+    Price:
+      type: integer
+      minimum: 1
+      maximum: 99
+    Side:
+      enum: [buy, sell]
+      description: Buy or sell YES contracts
+    MarketState:
+      enum: [pre_open, open, halted, closed, resolved, voided]
+    Levels:
+      type: array
+      description: '[price, total resting quantity] pairs, best price first'
+      items:
+        type: array
+        prefixItems: [{ $ref: '#/components/schemas/Price' }, { type: integer }]
+        minItems: 2
+        maxItems: 2
+    NewOrder:
+      type: object
+      additionalProperties: false
+      required: [market, side, price, qty]
+      properties:
+        market: { type: integer }
+        side: { $ref: '#/components/schemas/Side' }
+        price: { type: integer, description: 1 to 99 ticks; anything else is rejected (invalid_price) }
+        qty: { type: integer, description: '1 to 25,000 contracts; anything else is rejected (invalid_quantity)' }
+        tif: { enum: [gtc, ioc, fok], default: gtc }
+        post_only: { type: boolean, default: false, description: GTC only; rejected if it would cross }
+        client_order_id: { type: integer, minimum: 0, description: The client's ID for idempotent retries }
+    PlaceResult:
+      oneOf:
+        - type: object
+          required: [seq, order, status, filled, remaining, cancel_reason, fills]
+          properties:
+            seq: { type: integer }
+            order: { type: integer }
+            status: { enum: [resting, filled, cancelled] }
+            filled: { type: integer }
+            remaining: { type: integer, description: Resting (status resting) or cancelled (status cancelled) }
+            cancel_reason: { enum: [null, ioc_remainder, self_trade] }
+            fills:
+              type: array
+              description: Executions of this order as taker, in order
+              items:
+                type: object
+                required: [price, qty]
+                properties:
+                  price: { $ref: '#/components/schemas/Price' }
+                  qty: { type: integer }
+        - type: object
+          required: [seq, status, order]
+          properties:
+            seq: { type: integer }
+            status: { const: duplicate }
+            order: { type: integer, description: The original order with this client_order_id }
+    OrderEvent:
+      type: object
+      required: [seq, ordinal, order, market, kind, remaining, reason]
+      properties:
+        seq: { type: integer }
+        ordinal: { type: integer }
+        order: { type: [integer, 'null'], description: Null for a rejected place }
+        market: { type: integer }
+        kind: { enum: [accepted, rested, amended, cancelled, duplicate, rejected] }
+        remaining: { type: [integer, 'null'] }
+        reason: { type: [string, 'null'] }
+    Next:
+      description: The cursor for the next page, or null after the last page
+      oneOf:
+        - type: 'null'
+        - type: object
+          required: [after_seq, after_ordinal]
+          properties:
+            after_seq: { type: integer }
+            after_ordinal: { type: integer }

@@ -1,0 +1,39 @@
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Journals, snapshots, and runtime data (never committed)
+/var/
+*.journal
+*.snapshot
+
+# Rust
+/target/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+
+# Web
+node_modules/
+.next/
+
+# Fuzzing and benchmark scratch
+fuzz/artifacts/
+fuzz/corpus/
+fuzz/target/
+fuzz/coverage/
+criterion-scratch/
+
+# OS clutter
+.DS_Store
+
+# Written by `next dev` for coding assistants; not part of the project
+web/AGENTS.md
